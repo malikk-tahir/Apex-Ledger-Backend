@@ -12,12 +12,15 @@ import {
   getClientMonthlyLedger,
   getClientPayments,
   getMonthPayments,
+  getOutstandingClients,
   updateClientPayment,
 } from './clientPaymentControllers';
 
 const router = Router();
 
 router.use(isAuthenticatedUser);
+
+router.get('/clients-outstanding', getOutstandingClients);
 
 // Specific sub-routes first
 router.get('/clients/:clientId/payments/ledger', getClientMonthlyLedger);

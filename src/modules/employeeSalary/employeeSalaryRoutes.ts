@@ -7,6 +7,7 @@ import {
   deleteSalary,
   generateSalaries,
   getSalaries,
+  getSalariesDue,
   getEmployeeSalaries,
   paySalary,
   undoSalaryPayment,
@@ -17,6 +18,7 @@ const router = Router();
 router.use(isAuthenticatedUser);
 router.post('/generate', validate(generateSalariesSchema), generateSalaries);
 router.get('/', getSalaries);
+router.get('/due', getSalariesDue);
 router.patch('/:id/pay', upload.single('file'), validate(paySalarySchema), paySalary);
 router.patch('/:id/undo', undoSalaryPayment);
 router.route('/:id')

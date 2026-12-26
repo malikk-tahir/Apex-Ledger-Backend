@@ -11,6 +11,8 @@ import employeeRoutes from "./modules/employee/employeeRoutes";
 import employeeSalaryRoutes from "./modules/employeeSalary/employeeSalaryRoutes";
 import officeExpenseRoutes from "./modules/officeExpense/officeExpenseRoutes";
 import userRoutes from "./modules/user/userRoutes";
+import reportRoutes from "./modules/report/reportRoutes";
+import auditLogRoutes from "./modules/auditLog/auditLogRoutes";
 
 // 1. Explicitly type the Express application instance
 const app: Application = express();
@@ -68,6 +70,8 @@ app.use("/api/v1", clientPaymentRoutes);
 app.use("/api/v1/employees", employeeRoutes);
 app.use("/api/v1/salaries", employeeSalaryRoutes);
 app.use("/api/v1/transactions", officeExpenseRoutes);
+app.use("/api/v1/reports", reportRoutes);
+app.use("/api/v1/audit-logs", auditLogRoutes);
 
 app.use(error);
 

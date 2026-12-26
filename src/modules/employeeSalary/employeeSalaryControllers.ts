@@ -8,6 +8,7 @@ import EmployeePayment, { IEmployeePayment } from './employeeSalaryModel';
 import { generateSalaryRecords, getSalaryStatus } from './employeeSalaryService';
 import { uploadBufferToCloudinary } from '../../utils/cloudinary'
 import { v2 as cloudinary } from 'cloudinary'
+import { logAudit } from '../auditLog/auditLogModel';
 
 // POST /salaries/generate - body: { salaryMonth: "2026-10" }
 export const generateSalaries: RequestHandler = HandleAsyncError(async (req, res, next) => {
@@ -111,8 +112,15 @@ export const paySalary: RequestHandler = HandleAsyncError(async (req, res, next)
     return next(new ErrorHandler('Employee not found', 404));
   }
 
-  salary.isPaid = true;
-  salary.amountPaid = amountPaid !== undefined ? Number(amountPaid) : employee.baseSalary;
+  const paidBefore = salary.amountPaid;
+  const remaining = employee.baseSalary - salary.amountPaid;
+  const payNow = amountPaid !== undefined ? Number(amountPaid) : remaining;
+  if (payNow > remaining) {
+    return next(new ErrorHandler(`Amount is more than the remaining salary (PKR ${remaining})`, 400));
+  }
+
+  salary.amountPaid += payNow;
+  salary.isPaid = salary.amountPaid >= employee.baseSalary;
   if (paymentType) salary.paymentType = paymentType;
   salary.paymentDate = paymentDate ? new Date(paymentDate) : new Date();
 
@@ -132,9 +140,19 @@ export const paySalary: RequestHandler = HandleAsyncError(async (req, res, next)
 
   await salary.save();
 
+  await logAudit(req, {
+    entity: 'salary',
+    action: 'paid',
+    description: `Paid PKR ${payNow} salary to ${employee.name} (${salary.salaryMonth})`,
+    before: { amountPaid: paidBefore },
+    after: { amountPaid: salary.amountPaid, isPaid: salary.isPaid },
+  });
+
   res.status(200).json({
     success: true,
-    message: `Salary for ${salary.salaryMonth} marked as paid`,
+    message: salary.isPaid
+      ? `Salary for ${salary.salaryMonth} is fully paid`
+      : `Part payment recorded for ${salary.salaryMonth}`,
     data: salary,
   });
 });
@@ -158,12 +176,22 @@ export const undoSalaryPayment: RequestHandler = HandleAsyncError(async (req, re
     }
   }
 
+  const paidBeforeUndo = salary.amountPaid;
   salary.isPaid = false;
   salary.amountPaid = 0;
   salary.paymentDate = undefined;
   salary.paymentScreenshotUrl = undefined;
   salary.cloudinaryPublicId = undefined; 
   await salary.save();
+
+  const undoEmployee = await Employee.findById(salary.employeeId).select('name');
+  await logAudit(req, {
+    entity: 'salary',
+    action: 'undone',
+    description: `Undid salary payment of PKR ${paidBeforeUndo} for ${undoEmployee?.name || 'an employee'} (${salary.salaryMonth})`,
+    before: { amountPaid: paidBeforeUndo },
+    after: { amountPaid: 0 },
+  });
 
   res.status(200).json({
     success: true,
@@ -184,8 +212,45 @@ export const deleteSalary: RequestHandler = HandleAsyncError(async (req, res, ne
     return next(new ErrorHandler('Salary record not found', 404));
   }
 
+  const deletedEmployee = await Employee.findById(salary.employeeId).select('name');
+  await logAudit(req, {
+    entity: 'salary',
+    action: 'deleted',
+    description: `Deleted salary record of ${deletedEmployee?.name || 'an employee'} (${salary.salaryMonth})`,
+    before: { amountPaid: salary.amountPaid, isPaid: salary.isPaid },
+  });
+
   res.status(200).json({
     success: true,
     message: 'Salary record deleted successfully',
+  });
+});
+
+// GET /salaries/due - unpaid salaries that are overdue or due within 7 days
+export const getSalariesDue: RequestHandler = HandleAsyncError(async (req, res) => {
+  const limitDate = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+
+  const salaries = await EmployeePayment.find({
+    isPaid: false,
+    dueDate: { $lte: limitDate },
+  })
+    .populate('employeeId', 'name baseSalary isActive')
+    .sort({ dueDate: 1 });
+
+  const data = salaries
+    .filter((s: any) => s.employeeId && s.employeeId.isActive)
+    .map((s: any) => ({
+      _id: s._id,
+      employeeId: s.employeeId._id,
+      name: s.employeeId.name,
+      amount: s.employeeId.baseSalary - s.amountPaid,
+      dueDate: s.dueDate,
+      status: getSalaryStatus(s),
+    }));
+
+  res.status(200).json({
+    success: true,
+    totalDue: data.reduce((sum, s) => sum + s.amount, 0),
+    data,
   });
 });

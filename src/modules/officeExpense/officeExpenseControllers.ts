@@ -4,9 +4,12 @@ import mongoose from 'mongoose';
 import ErrorHandler from '../../utils/errorHandler';
 import ApiFeatures from '../../utils/apiFeatures';
 import Transaction, { IOfficeExpense } from './officeExpenseModel';
+import { ClientPayment } from '../clientPayment/clientPaymentModel';
+import EmployeePayment from '../employeeSalary/employeeSalaryModel';
 import { getDateFilter } from '../../utils/dateUtils';
 import { uploadBufferToCloudinary } from '../../utils/cloudinary'
 import { v2 as cloudinary } from 'cloudinary'
+import { logAudit } from '../auditLog/auditLogModel';
 
 export const addTransaction: RequestHandler = HandleAsyncError(async (req, res, next) => {
   const { type, amount, purpose, paymentType, transactionDate } = req.body;
@@ -27,6 +30,13 @@ export const addTransaction: RequestHandler = HandleAsyncError(async (req, res, 
     transactionDate: transactionDate ? new Date(transactionDate) : new Date(),
     ...(screenshotUrl ? { receiptScreenshotUrl: screenshotUrl } : {}),
     ...(cloudinaryPublicId ? { cloudinaryPublicId } : {}),
+  });
+
+  await logAudit(req, {
+    entity: 'office_transaction',
+    action: 'added',
+    description: `Added money ${type} of PKR ${Number(amount)} (${purpose})`,
+    after: { type, amount: Number(amount), purpose, paymentType },
   });
 
   res.status(201).json({
@@ -94,8 +104,26 @@ export const getTransactionSummary: RequestHandler = HandleAsyncError(async (req
     },
   ]);
 
-  const totalIncoming = totals.find((t) => t._id === 'in')?.totalAmount || 0;
-  const totalOutgoing = totals.find((t) => t._id === 'out')?.totalAmount || 0;
+  const clientMatch: Record<string, any> = { category: 'client_amount' };
+  const salaryMatch: Record<string, any> = { amountPaid: { $gt: 0 } };
+  if (Object.keys(dateFilter).length > 0) {
+    clientMatch.paymentDate = dateFilter;
+    salaryMatch.paymentDate = dateFilter;
+  }
+
+  const [clientTotal] = await ClientPayment.aggregate([
+    { $match: clientMatch },
+    { $group: { _id: null, total: { $sum: '$amountPaid' } } },
+  ]);
+  const [salaryTotal] = await EmployeePayment.aggregate([
+    { $match: salaryMatch },
+    { $group: { _id: null, total: { $sum: '$amountPaid' } } },
+  ]);
+
+  const totalIncoming =
+    (totals.find((t) => t._id === 'in')?.totalAmount || 0) + (clientTotal?.total || 0);
+  const totalOutgoing =
+    (totals.find((t) => t._id === 'out')?.totalAmount || 0) + (salaryTotal?.total || 0);
   const netBalance = totalIncoming - totalOutgoing;
 
   res.status(200).json({
@@ -166,6 +194,26 @@ export const updateTransaction: RequestHandler = HandleAsyncError(async (req, re
     { new: true, runValidators: true }
   );
 
+  await logAudit(req, {
+    entity: 'office_transaction',
+    action: 'edited',
+    description: `Edited money ${transaction.type} entry (${transaction.purpose})`,
+    before: {
+      type: transaction.type,
+      amount: transaction.amount,
+      purpose: transaction.purpose,
+      paymentType: transaction.paymentType,
+      transactionDate: transaction.transactionDate,
+    },
+    after: {
+      type: updatedTransaction?.type,
+      amount: updatedTransaction?.amount,
+      purpose: updatedTransaction?.purpose,
+      paymentType: updatedTransaction?.paymentType,
+      transactionDate: updatedTransaction?.transactionDate,
+    },
+  });
+
   res.status(200).json({
     success: true,
     message: 'Transaction updated successfully',
@@ -193,6 +241,18 @@ export const deleteTransaction: RequestHandler = HandleAsyncError(async (req, re
   }
 
   await transaction.deleteOne();
+
+  await logAudit(req, {
+    entity: 'office_transaction',
+    action: 'deleted',
+    description: `Deleted money ${transaction.type} entry of PKR ${transaction.amount} (${transaction.purpose})`,
+    before: {
+      type: transaction.type,
+      amount: transaction.amount,
+      purpose: transaction.purpose,
+      transactionDate: transaction.transactionDate,
+    },
+  });
 
   res.status(200).json({
     success: true,

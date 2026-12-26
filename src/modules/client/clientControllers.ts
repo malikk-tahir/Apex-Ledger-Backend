@@ -3,6 +3,8 @@ import HandleAsyncError from '../../middleware/handleAsyncError';
 import ErrorHandler from '../../utils/errorHandler';
 import Client from './clientModel';
 import ApiFeatures from '../../utils/apiFeatures';
+import { toMonthKey } from '../../utils/dateUtils';
+import { logAudit } from '../auditLog/auditLogModel';
 
 export const createClient: RequestHandler = HandleAsyncError(
   async (req, res, next) => {
@@ -41,6 +43,13 @@ export const createClient: RequestHandler = HandleAsyncError(
     // Only assign date if provided, otherwise let Mongoose default handle it
     if (date) {
       clientData.date = date;
+    }
+
+    // Remember the first fee, starting from the client's start month
+    if (type === 'retainer' && monthlyContractAmount !== undefined) {
+      clientData.contractHistory = [
+        { amount: monthlyContractAmount, effectiveFrom: toMonthKey(date ? new Date(date) : new Date()) },
+      ];
     }
 
     const newClient = await Client.create(clientData);
@@ -146,11 +155,52 @@ export const updateClient: RequestHandler = HandleAsyncError(
       updateData.monthlyContractAmount = null;
     } else if (monthlyContractAmount !== undefined) {
       updateData.monthlyContractAmount = monthlyContractAmount;
+
+      // Fee changed: keep the old fee for past months, new fee starts this month
+      if (Number(monthlyContractAmount) !== client.monthlyContractAmount) {
+        const history = client.contractHistory.map((h) => ({ amount: h.amount, effectiveFrom: h.effectiveFrom }));
+        if (history.length === 0 && client.monthlyContractAmount) {
+          history.push({
+            amount: client.monthlyContractAmount,
+            effectiveFrom: toMonthKey(client.date || client.createdAt),
+          });
+        }
+        const thisMonth = toMonthKey();
+        const sameMonth = history.find((h) => h.effectiveFrom === thisMonth);
+        if (sameMonth) {
+          sameMonth.amount = Number(monthlyContractAmount);
+        } else {
+          history.push({ amount: Number(monthlyContractAmount), effectiveFrom: thisMonth });
+        }
+        updateData.contractHistory = history;
+      }
     }
 
     const updatedClient = await Client.findByIdAndUpdate(id, updateData, {
       new: true,
       runValidators: true,
+    });
+
+    await logAudit(req, {
+      entity: 'client',
+      action: 'edited',
+      description: `Edited client ${client.companyName}`,
+      before: {
+        companyName: client.companyName,
+        ownerName: client.ownerName,
+        contact: client.contact,
+        address: client.address,
+        monthlyContractAmount: client.monthlyContractAmount,
+        date: client.date,
+      },
+      after: {
+        companyName: updatedClient?.companyName,
+        ownerName: updatedClient?.ownerName,
+        contact: updatedClient?.contact,
+        address: updatedClient?.address,
+        monthlyContractAmount: updatedClient?.monthlyContractAmount,
+        date: updatedClient?.date,
+      },
     });
 
     res.status(200).json({

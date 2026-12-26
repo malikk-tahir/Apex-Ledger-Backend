@@ -20,6 +20,7 @@ export interface IClient extends Document {
   type: 'retainer' | 'one_time';
   services: ('media' | 'graphic' | 'web' | 'package' | 'all')[];
   monthlyContractAmount: number;
+  contractHistory: { amount: number; effectiveFrom: string }[]; // fee changes, e.g. { amount: 60000, effectiveFrom: '2026-12' }
   date: Date;
   createdAt: Date;
 }
@@ -51,6 +52,10 @@ const ClientSchema = new Schema<IClient>(
       required: true,
     },
     monthlyContractAmount: { type: Number, default: undefined},
+    contractHistory: {
+      type: [{ amount: { type: Number, required: true }, effectiveFrom: { type: String, required: true }, _id: false }],
+      default: [],
+    },
     date: { type: Date, required: true, default: Date.now },
   },
   { timestamps: true }

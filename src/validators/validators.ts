@@ -20,6 +20,24 @@ export const loginUserSchema = z.object({
   }),
 });
 
+export const forgotPasswordSchema = z.object({
+  body: z.object({
+    email: z.string({ message: 'Email is required' }).email('Please provide a valid email'),
+  }),
+});
+
+export const resetPasswordSchema = z.object({
+  body: z.object({
+    password: z.string({ message: 'New password is required' }).min(6, 'Password must be at least 6 characters'),
+  }),
+});
+
+export const changePasswordSchema = z.object({
+  body: z.object({
+    currentPassword: z.string({ message: 'Current password is required' }).min(1, 'Current password is required'),
+    newPassword: z.string({ message: 'New password is required' }).min(6, 'Password must be at least 6 characters'),
+  }),
+});
 
 // ==================== CLIENT VALIDATORS ====================
 const businessCategories = [

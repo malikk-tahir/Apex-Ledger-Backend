@@ -2,6 +2,7 @@ import mongoose, { Document, Model, Schema } from 'mongoose';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import validator from 'validator';
+import crypto from 'crypto';
 
 // 1. Define the TypeScript interface for the User Document
 export interface IUser extends Document {
@@ -9,10 +10,13 @@ export interface IUser extends Document {
   email: string;
   mobile_no: string;
   password: string;
+  resetPasswordToken?: string;
+  resetPasswordExpire?: Date;
   createdAt: Date;
   updatedAt: Date;
   comparePassword(enteredPassword: string): Promise<boolean>;
   getJWTToken(): string;
+  getResetPasswordToken(): string;
 }
 
 interface IUserModel extends Model<IUser> {}
@@ -49,6 +53,9 @@ const UserSchema = new Schema<IUser, IUserModel>(
       minlength: [4, 'Password must be at least 4 characters'],
       select: false,
     },
+
+    resetPasswordToken: { type: String, select: false },
+    resetPasswordExpire: { type: Date, select: false },
   },
   {
     timestamps: true,
@@ -74,6 +81,14 @@ UserSchema.methods.getJWTToken = function (): string {
   return jwt.sign({ id: this._id }, process.env.JWT_SECRET as string, {
     expiresIn: process.env.JWT_EXPIRES_TIME as string,
   } as jwt.SignOptions);
+};
+
+// 7. Create a one-time reset token. Only a hashed copy is stored; the plain token goes in the email.
+UserSchema.methods.getResetPasswordToken = function (): string {
+  const resetToken = crypto.randomBytes(32).toString('hex');
+  this.resetPasswordToken = crypto.createHash('sha256').update(resetToken).digest('hex');
+  this.resetPasswordExpire = new Date(Date.now() + 15 * 60 * 1000);
+  return resetToken;
 };
 
 export default mongoose.model<IUser, IUserModel>('User', UserSchema);

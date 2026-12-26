@@ -8,6 +8,20 @@ import ApiFeatures from '../../utils/apiFeatures';
 import { MONTH_REGEX, toMonthKey, monthRange } from '../../utils/dateUtils';
 import { uploadBufferToCloudinary } from '../../utils/cloudinary';
 import { v2 as cloudinary } from 'cloudinary';
+import { logAudit } from '../auditLog/auditLogModel';
+
+// Fee for a given month: the latest fee that started on or before that month
+const getContractAmountForMonth = (
+  client: { monthlyContractAmount?: number; contractHistory?: { amount: number; effectiveFrom: string }[] },
+  month: string
+): number => {
+  const history = [...(client.contractHistory || [])].sort((a, b) =>
+    a.effectiveFrom.localeCompare(b.effectiveFrom)
+  );
+  if (history.length === 0) return client.monthlyContractAmount || 0;
+  const started = history.filter((h) => h.effectiveFrom <= month);
+  return started.length > 0 ? started[started.length - 1].amount : history[0].amount;
+};
 
 export const addClientPayment: RequestHandler = HandleAsyncError(
   async (req, res, next) => {
@@ -74,6 +88,13 @@ export const addClientPayment: RequestHandler = HandleAsyncError(
         status: 'paid',
       });
 
+      await logAudit(req, {
+        entity: 'client_payment',
+        action: 'added',
+        description: `Added ${paymentCategory.replace('_', ' ')} of PKR ${amount} for ${client.companyName} (${resolvedMonth})`,
+        after: { amountPaid: amount, category: paymentCategory, monthYear: resolvedMonth },
+      });
+
       return res.status(201).json({
         success: true,
         message: 'Payment recorded successfully',
@@ -81,15 +102,15 @@ export const addClientPayment: RequestHandler = HandleAsyncError(
       });
     }
 
-    const contractAmount = client.monthlyContractAmount;
+    if (typeof monthYear !== 'string' || !MONTH_REGEX.test(monthYear)) {
+      return next(new ErrorHandler('monthYear must look like 2026-10', 400));
+    }
+
+    const contractAmount = getContractAmountForMonth(client, monthYear);
     if (!contractAmount || contractAmount <= 0) {
       return next(
         new ErrorHandler('This retainer client has no valid monthly contract amount', 400)
       );
-    }
-
-    if (typeof monthYear !== 'string' || !MONTH_REGEX.test(monthYear)) {
-      return next(new ErrorHandler('monthYear must look like 2026-10', 400));
     }
 
     const [row] = await ClientPayment.aggregate<{
@@ -137,6 +158,13 @@ export const addClientPayment: RequestHandler = HandleAsyncError(
           ? 'paid'
           : 'partial'
         : 'paid',
+    });
+
+    await logAudit(req, {
+      entity: 'client_payment',
+      action: 'added',
+      description: `Added ${paymentCategory.replace('_', ' ')} of PKR ${amount} for ${client.companyName} (${monthYear})`,
+      after: { amountPaid: amount, category: paymentCategory, monthYear },
     });
 
     res.status(201).json({
@@ -224,7 +252,7 @@ export const getClientMonthlyLedger: RequestHandler = HandleAsyncError(
       return next(new ErrorHandler('Monthly ledger is only for retainer clients', 400));
     }
 
-    const contractAmount = client.monthlyContractAmount || 0;
+    const contractAmount = client.monthlyContractAmount || 0; // current fee
 
     const rows = await ClientPayment.aggregate<{
       _id: string;
@@ -275,15 +303,16 @@ export const getClientMonthlyLedger: RequestHandler = HandleAsyncError(
       .reverse()
       .map((monthYear) => {
         const stats = statsByMonth.get(monthYear);
+        const monthAmount = getContractAmountForMonth(client, monthYear);
         const contractPaidAmount = stats?.contractPaid ?? 0;
         const extraExpensesAmount = stats?.extraExpenses ?? 0;
         const paidAmount = stats?.total ?? 0;
-        const isPaid = contractPaidAmount >= contractAmount;
-        const remainingBalance = Math.max(contractAmount - contractPaidAmount, 0);
+        const isPaid = contractPaidAmount >= monthAmount;
+        const remainingBalance = Math.max(monthAmount - contractPaidAmount, 0);
 
         return {
           monthYear,
-          contractAmount,
+          contractAmount: monthAmount,
           contractPaidAmount,
           extraExpensesAmount,
           paidAmount,
@@ -293,9 +322,9 @@ export const getClientMonthlyLedger: RequestHandler = HandleAsyncError(
       });
 
     const dueMonths = months.filter((m) => m.monthYear <= nowMonth);
-    const totalDue = dueMonths.length * contractAmount;
+    const totalDue = dueMonths.reduce((sum, m) => sum + m.contractAmount, 0);
     const totalPaid = dueMonths.reduce(
-      (sum, m) => sum + Math.min(m.contractPaidAmount, contractAmount),
+      (sum, m) => sum + Math.min(m.contractPaidAmount, m.contractAmount),
       0
     );
 
@@ -335,7 +364,7 @@ export const getMonthPayments: RequestHandler = HandleAsyncError(
       return next(new ErrorHandler('Retainer client not found', 404));
     }
 
-    const contractAmount = client.monthlyContractAmount || 0;
+    const contractAmount = getContractAmountForMonth(client, targetMonth);
     const payments = await ClientPayment.find({
       clientId: client._id,
       monthYear: targetMonth,
@@ -374,6 +403,31 @@ export const getMonthPayments: RequestHandler = HandleAsyncError(
   }
 );
 
+// Recalculates stored remainingBalance and status for one retainer client's month
+const refreshMonthPayments = async (clientId: unknown, monthYear: string) => {
+  const client = await Client.findById(clientId);
+  if (!client || client.type !== 'retainer') return;
+
+  const contractAmount = getContractAmountForMonth(client, monthYear);
+  const payments = await ClientPayment.find({ clientId: client._id, monthYear }).sort({
+    paymentDate: 1,
+    createdAt: 1,
+  });
+
+  let contractPaid = 0;
+  for (const payment of payments) {
+    if (payment.category === 'client_amount') {
+      contractPaid += payment.amountPaid;
+      payment.remainingBalance = Math.max(contractAmount - contractPaid, 0);
+      payment.status = contractPaid >= contractAmount ? 'paid' : 'partial';
+    } else {
+      payment.remainingBalance = 0;
+      payment.status = 'paid';
+    }
+    await payment.save();
+  }
+};
+
 export const updateClientPayment: RequestHandler = HandleAsyncError(
   async (req, res, next) => {
     const { id } = req.params;
@@ -382,6 +436,16 @@ export const updateClientPayment: RequestHandler = HandleAsyncError(
     if (!payment) {
       return next(new ErrorHandler('Payment record not found', 404));
     }
+
+    const oldClientId = payment.clientId;
+    const oldMonth = payment.monthYear;
+    const before = {
+      amountPaid: payment.amountPaid,
+      category: payment.category,
+      monthYear: payment.monthYear,
+      paymentType: payment.paymentType,
+      paymentDate: payment.paymentDate,
+    };
 
     const updateData: any = { ...req.body };
 
@@ -408,6 +472,28 @@ export const updateClientPayment: RequestHandler = HandleAsyncError(
       runValidators: true,
       omitUndefined: true,
     }).populate('clientId', 'companyName ownerName type');
+
+    // Recalculate the new month, and the old one too if the payment moved
+    if (payment) {
+      await refreshMonthPayments(payment.clientId._id, payment.monthYear);
+      if (String(oldClientId) !== String(payment.clientId._id) || oldMonth !== payment.monthYear) {
+        await refreshMonthPayments(oldClientId, oldMonth);
+      }
+
+      await logAudit(req, {
+        entity: 'client_payment',
+        action: 'edited',
+        description: `Edited payment for ${(payment.clientId as any).companyName} (${oldMonth})`,
+        before,
+        after: {
+          amountPaid: payment.amountPaid,
+          category: payment.category,
+          monthYear: payment.monthYear,
+          paymentType: payment.paymentType,
+          paymentDate: payment.paymentDate,
+        },
+      });
+    }
 
     res.status(200).json({
       success: true,
@@ -437,10 +523,85 @@ export const deleteClientPayment: RequestHandler = HandleAsyncError(
     }
 
     await payment.deleteOne();
+    await refreshMonthPayments(payment.clientId, payment.monthYear);
+
+    const paymentClient = await Client.findById(payment.clientId).select('companyName');
+    await logAudit(req, {
+      entity: 'client_payment',
+      action: 'deleted',
+      description: `Deleted payment of PKR ${payment.amountPaid} for ${paymentClient?.companyName || 'a client'} (${payment.monthYear})`,
+      before: {
+        amountPaid: payment.amountPaid,
+        category: payment.category,
+        monthYear: payment.monthYear,
+        paymentDate: payment.paymentDate,
+      },
+    });
 
     res.status(200).json({
       success: true,
       message: 'Payment and associated cloud receipt deleted successfully',
+    });
+  }
+);
+
+// Retainer clients who still owe money (same rules as the monthly ledger)
+export const getOutstandingClients: RequestHandler = HandleAsyncError(
+  async (req, res) => {
+    const nowMonth = toMonthKey();
+    const clients = await Client.find({ type: 'retainer' });
+
+    const paidRows = await ClientPayment.aggregate<{
+      _id: { clientId: string; monthYear: string };
+      paid: number;
+    }>([
+      { $match: { category: 'client_amount' } },
+      {
+        $group: {
+          _id: { clientId: '$clientId', monthYear: '$monthYear' },
+          paid: { $sum: '$amountPaid' },
+        },
+      },
+    ]);
+
+    const paidMap = new Map(
+      paidRows.map((r) => [`${r._id.clientId}_${r._id.monthYear}`, r.paid])
+    );
+
+    const data = [];
+    for (const client of clients) {
+      if ((client.monthlyContractAmount || 0) <= 0) continue;
+
+      const startMonth = toMonthKey(client.date || client.createdAt);
+      if (startMonth > nowMonth) continue;
+
+      let unpaidMonths = 0;
+      let totalOwed = 0;
+      for (const month of monthRange(startMonth, nowMonth)) {
+        const paid = paidMap.get(`${client._id}_${month}`) ?? 0;
+        const monthAmount = getContractAmountForMonth(client, month);
+        if (paid < monthAmount) {
+          unpaidMonths += 1;
+          totalOwed += monthAmount - paid;
+        }
+      }
+
+      if (totalOwed > 0) {
+        data.push({
+          clientId: client._id,
+          companyName: client.companyName,
+          unpaidMonths,
+          totalOwed,
+        });
+      }
+    }
+
+    data.sort((a, b) => b.totalOwed - a.totalOwed);
+
+    res.status(200).json({
+      success: true,
+      totalOwed: data.reduce((sum, c) => sum + c.totalOwed, 0),
+      data,
     });
   }
 );
